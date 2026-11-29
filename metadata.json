@@ -1,0 +1,6 @@
+{
+  "name": "Copiloto Detector",
+  "description": "Bancada Experimental Somente Leitura para diagnóstico de árvore de acessibilidade, leitura multi-janela e parsers de ofertas do aplicativo alvo (com.ubercab.driver).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

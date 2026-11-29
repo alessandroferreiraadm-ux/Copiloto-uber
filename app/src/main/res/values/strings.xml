@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Copiloto Detector</string>
+    <string name="accessibility_service_label">Copiloto Detector (Somente Leitura)</string>
+    <string name="accessibility_service_description">Bancada experimental somente leitura para diagnosticar a árvore de acessibilidade e extrair dados de ofertas do aplicativo alvo.</string>
+    <string name="subtitle_workbench">Bancada Experimental • Somente Leitura</string>
+    <string name="nav_bancada">Bancada</string>
+    <string name="nav_arvore">Árvore</string>
+    <string name="nav_logs">Logs</string>
+    <string name="nav_ajustes">Ajustes</string>
+</resources>
