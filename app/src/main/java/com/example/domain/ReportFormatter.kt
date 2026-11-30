@@ -30,6 +30,8 @@ data class SystemAuthStatus(
 }
 
 object ReportFormatter {
+    private val ptBrLocale = Locale.forLanguageTag("pt-BR")
+
     fun buildFullReport(
         auth: SystemAuthStatus,
         telemetry: TelemetryState
@@ -37,6 +39,7 @@ object ReportFormatter {
         val last = telemetry.lastEvent
         val offer = telemetry.activeOffer
         val diag = telemetry.diagnostics
+        val ref = telemetry.referenceTest
 
         appendLine("COPILOTO DETECTOR")
         appendLine("Bancada Experimental • Somente Leitura")
@@ -48,7 +51,7 @@ object ReportFormatter {
         appendLine(" * Horário: ${last.timestampFormatted}")
         appendLine(" * Pacote de origem: ${last.sourcePackage}")
         appendLine(" * Evento: ${last.eventTypeName}")
-        appendLine(" * Estratégia de raiz: ${last.rootStrategy}")
+        appendLine(" * Estratégia de raiz: ${last.rootStrategy} (${last.rootsFound} raiz/es)")
         appendLine(" * Estado de processamento: ${last.processingState}")
 
         appendLine("C. LEITURA DA ÁRVORE (DADOS BRUTOS)")
@@ -85,9 +88,16 @@ object ReportFormatter {
         }
 
         appendLine("F. DIAGNÓSTICO E LATÊNCIA INTERNA")
-        appendLine(" * Eventos: ${diag.totalEvents}")
+        appendLine(" * Eventos recebidos: ${diag.totalEvents}")
+        appendLine(" * Raízes identificadas: ${diag.rootsIdentified}")
+        appendLine(" * Árvores percorridas: ${diag.treesTraversed}")
+        appendLine(" * Nós encontrados (acumulado): ${diag.totalNodesFound}")
+        appendLine(" * Textos capturados (acumulado): ${diag.totalTextsCaptured}")
+        appendLine(" * Descrições capturadas (acumulado): ${diag.totalDescriptionsCaptured}")
         appendLine(" * Erros: ${diag.errors}")
         appendLine(" * Descartados: ${diag.discarded}")
+        appendLine(" * Pacote de origem mais recente: ${diag.lastSourcePackage}")
+        appendLine(" * Resultado mais recente: ${diag.lastCaptureResult}")
         appendLine(" * Último erro de leitura: ${diag.lastReadError}")
         appendLine(" * Latência atual: leitura=${fmtMs(diag.readLatencyMs)}, parser=${fmtMs(diag.parserLatencyMs)}, UI=${fmtMs(diag.uiLatencyMs)}")
         appendLine(" * Contadores de eventos:")
@@ -101,6 +111,17 @@ object ReportFormatter {
             diag.alerts.forEach { appendLine("   * $it") }
         }
 
+        appendLine("G. TESTE DE REFERÊNCIA DA ACESSIBILIDADE (ETAPA 2)")
+        appendLine(" * Eventos recebidos: ${ref.eventsReceived} (${ref.lastEventType})")
+        appendLine(" * Raiz disponível: ${if (ref.rootAvailable) "SIM (${ref.rootStrategy})" else "NÃO"}")
+        appendLine(" * Árvore disponível: ${if (ref.treeAvailable) "SIM" else "NÃO"}")
+        appendLine(" * Quantidade de nós: ${ref.nodesCount}")
+        appendLine(" * Textos encontrados: ${ref.textsFound.size}")
+        appendLine(" * Descrições encontradas: ${ref.descriptionsFound.size}")
+        appendLine(" * Erros de leitura: ${ref.readErrorsCount} (${ref.lastReadError})")
+        appendLine(" * Tempo de processamento: ${fmtMs(ref.processingTimeMs)}")
+        appendLine(" * Resultado: ${ref.captureResult}")
+
         appendLine("LOGS TÉCNICOS (${telemetry.logs.size})")
         telemetry.logs.forEach { log ->
             appendLine("${log.timeFormatted} [${log.tag}]")
@@ -109,5 +130,5 @@ object ReportFormatter {
         }
     }
 
-    private fun fmtMs(ms: Double): String = String.format(Locale("pt", "BR"), "%.2fms", ms)
+    private fun fmtMs(ms: Double): String = String.format(ptBrLocale, "%.2fms", ms)
 }

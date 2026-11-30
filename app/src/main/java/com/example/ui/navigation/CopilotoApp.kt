@@ -53,6 +53,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.R
 import com.example.ui.screens.BancadaScreen
 import com.example.ui.screens.LogsScreen
+import com.example.ui.screens.ReferenceScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TreeInspectorScreen
 import com.example.ui.theme.CopilotoTheme
@@ -60,6 +61,7 @@ import com.example.ui.viewmodel.CopilotoViewModel
 import kotlinx.coroutines.launch
 
 const val ROUTE_BANCADA = "bancada"
+const val ROUTE_REFERENCIA = "referencia"
 const val ROUTE_ARVORE = "arvore"
 const val ROUTE_LOGS = "logs"
 const val ROUTE_AJUSTES = "ajustes"
@@ -156,7 +158,10 @@ fun CopilotoApp(
                     if (!useRail) {
                         NavigationBar {
                             WorkbenchDestination.entries.forEach { dest ->
-                                val selected = currentDestination?.hierarchy?.any { it.route == dest.route } == true
+                                val selected = currentDestination?.hierarchy?.any {
+                                    it.route == dest.route ||
+                                        (dest == WorkbenchDestination.BANCADA && it.route == ROUTE_REFERENCIA)
+                                } == true
                                 val label = stringResource(dest.labelRes)
                                 NavigationBarItem(
                                     selected = selected,
@@ -191,7 +196,10 @@ fun CopilotoApp(
                     if (useRail) {
                         NavigationRail {
                             WorkbenchDestination.entries.forEach { dest ->
-                                val selected = currentDestination?.hierarchy?.any { it.route == dest.route } == true
+                                val selected = currentDestination?.hierarchy?.any {
+                                    it.route == dest.route ||
+                                        (dest == WorkbenchDestination.BANCADA && it.route == ROUTE_REFERENCIA)
+                                } == true
                                 val label = stringResource(dest.labelRes)
                                 NavigationRailItem(
                                     selected = selected,
@@ -228,6 +236,11 @@ fun CopilotoApp(
                                 telemetry = telemetry,
                                 settings = settings,
                                 onOpenAccessibilitySettings = openAccessibilitySettings,
+                                onOpenReferenceScreen = {
+                                    navController.navigate(ROUTE_REFERENCIA) {
+                                        launchSingleTop = true
+                                    }
+                                },
                                 onCopyFullReport = {
                                     copyToClipboard("Relatório Copiloto", viewModel.buildDiagnosticReport())
                                 },
@@ -237,6 +250,17 @@ fun CopilotoApp(
                                         snackbarHostState.showSnackbar("Contadores da bancada reiniciados.")
                                     }
                                 }
+                            )
+                        }
+
+                        composable(ROUTE_REFERENCIA) {
+                            ReferenceScreen(
+                                authStatus = authStatus,
+                                referenceTest = telemetry.referenceTest,
+                                onSetReferenceActive = viewModel::setReferenceScreenActive,
+                                onResetReferenceTest = viewModel::resetReferenceTest,
+                                onOpenAccessibilitySettings = openAccessibilitySettings,
+                                onBack = { navController.popBackStack() }
                             )
                         }
 

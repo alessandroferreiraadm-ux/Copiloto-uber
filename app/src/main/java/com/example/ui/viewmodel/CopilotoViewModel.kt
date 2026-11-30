@@ -70,6 +70,14 @@ class CopilotoViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
+    fun setReferenceScreenActive(active: Boolean) {
+        AccessibilityTelemetryStore.setReferenceModeActive(active)
+    }
+
+    fun resetReferenceTest() {
+        AccessibilityTelemetryStore.resetReferenceTest()
+    }
+
     fun buildDiagnosticReport(): String {
         refreshSystemStatus()
         return ReportFormatter.buildFullReport(_systemStatus.value, telemetry.value)

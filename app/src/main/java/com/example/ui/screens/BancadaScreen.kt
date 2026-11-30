@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -40,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.prefs.WorkbenchSettings
+import com.example.data.telemetry.ReferenceTestSnapshot
 import com.example.data.telemetry.TelemetryState
 import com.example.domain.SystemAuthStatus
 import com.example.ui.theme.LocalCockpitColors
@@ -63,6 +66,7 @@ fun BancadaScreen(
     telemetry: TelemetryState,
     settings: WorkbenchSettings,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenReferenceScreen: () -> Unit,
     onCopyFullReport: () -> Unit,
     onResetDiagnostics: () -> Unit,
     modifier: Modifier = Modifier
@@ -84,7 +88,6 @@ fun BancadaScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Workbench Header Banner
             WorkbenchHeaderBanner(
                 authStatus = authStatus,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
@@ -95,6 +98,11 @@ fun BancadaScreen(
             if (!authStatus.isEnabledInSystemSettings) {
                 AccessibilityActivationBanner(onOpenAccessibilitySettings = onOpenAccessibilitySettings)
             }
+
+            ReferenceTestEntryCard(
+                referenceTest = telemetry.referenceTest,
+                onOpenReferenceScreen = onOpenReferenceScreen
+            )
 
             if (isWide) {
                 Row(
@@ -150,8 +158,7 @@ private fun WorkbenchHeaderBanner(
             painter = painterResource(id = R.drawable.img_cockpit_banner),
             contentDescription = "Cabeçalho da bancada Copiloto Detector",
             contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .matchParentSize()
+            modifier = Modifier.matchParentSize()
         )
         Box(
             modifier = Modifier
@@ -268,6 +275,60 @@ private fun WorkbenchHeaderBanner(
 }
 
 @Composable
+private fun ReferenceTestEntryCard(
+    referenceTest: ReferenceTestSnapshot,
+    onOpenReferenceScreen: () -> Unit
+) {
+    val cockpitColors = LocalCockpitColors.current
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            1.dp,
+            if (referenceTest.isApproved) cockpitColors.safe else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Science,
+                contentDescription = null,
+                tint = if (referenceTest.isApproved) cockpitColors.safe else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(28.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Etapa 2 • Tela Controlada de Referência",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = if (referenceTest.eventsReceived > 0) {
+                        "${referenceTest.captureResult} (${referenceTest.textsFound.size} textos, ${referenceTest.descriptionsFound.size} desc.)"
+                    } else {
+                        "Comprove a leitura da árvore em elementos conhecidos antes dos testes no Uber."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            FilledTonalButton(
+                onClick = onOpenReferenceScreen,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("open_reference_screen_button")
+            ) {
+                Text("Abrir Teste")
+            }
+        }
+    }
+}
+
+@Composable
 private fun AccessibilityActivationBanner(onOpenAccessibilitySettings: () -> Unit) {
     val cockpitColors = LocalCockpitColors.current
     Card(
@@ -282,7 +343,7 @@ private fun AccessibilityActivationBanner(onOpenAccessibilitySettings: () -> Uni
                 color = MaterialTheme.colorScheme.onTertiaryContainer
             )
             Text(
-                text = "Ative \"Copiloto Detector (Somente Leitura)\" nas configurações de Acessibilidade para ler eventos de com.ubercab.driver em tempo real.",
+                text = "Ative \"Copiloto Detector (Somente Leitura)\" nas configurações de Acessibilidade para ler eventos da Tela de Referência e de com.ubercab.driver.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onTertiaryContainer
             )
@@ -340,7 +401,7 @@ private fun SectionBLastRealEventCard(telemetry: TelemetryState) {
         KeyValueRow("Horário", last.timestampFormatted)
         KeyValueRow("Pacote de origem", last.sourcePackage)
         KeyValueRow("Evento", last.eventTypeName)
-        KeyValueRow("Estratégia de raiz", last.rootStrategy)
+        KeyValueRow("Estratégia de raiz", "${last.rootStrategy} (${last.rootsFound} raiz/es)")
         KeyValueRow("Nós / Textos / Desc.", "${last.nodesRead} nós • ${last.textCount} textos • ${last.descriptionCount} desc.")
         KeyValueRow("Processamento", last.processingState, valueColor = statusColor)
     }
@@ -368,7 +429,6 @@ private fun SectionDParsedOfferCard(
             Spacer(modifier = Modifier.height(4.dp))
         }
 
-        // Highlighted Fare Row
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -465,7 +525,7 @@ private fun SectionEMissingFieldsCard(telemetry: TelemetryState) {
 private fun SectionFDiagnosticsCard(telemetry: TelemetryState) {
     val diag = telemetry.diagnostics
     val cockpitColors = LocalCockpitColors.current
-    val locale = Locale("pt", "BR")
+    val locale = remember { Locale.forLanguageTag("pt-BR") }
 
     SectionCard(title = "F. DIAGNÓSTICO E LATÊNCIA INTERNA") {
         Row(
@@ -473,10 +533,15 @@ private fun SectionFDiagnosticsCard(telemetry: TelemetryState) {
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             StatBadge("Eventos", "${diag.totalEvents}")
+            StatBadge("Raízes", "${diag.rootsIdentified}")
+            StatBadge("Árvores", "${diag.treesTraversed}")
             StatBadge("Erros", "${diag.errors}", if (diag.errors > 0) cockpitColors.danger else MaterialTheme.colorScheme.onSurface)
-            StatBadge("Descartados", "${diag.discarded}", if (diag.discarded > 0) cockpitColors.caution else MaterialTheme.colorScheme.onSurface)
         }
         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+        KeyValueRow("Nós / Textos / Desc.", "${diag.totalNodesFound} nós • ${diag.totalTextsCaptured} textos • ${diag.totalDescriptionsCaptured} desc.")
+        KeyValueRow("Descartados", "${diag.discarded}")
+        KeyValueRow("Pacote recente", diag.lastSourcePackage)
+        KeyValueRow("Resultado recente", diag.lastCaptureResult)
         KeyValueRow("Último erro", diag.lastReadError)
         KeyValueRow(
             "Latência",
@@ -496,7 +561,7 @@ private fun SectionFDiagnosticsCard(telemetry: TelemetryState) {
         if (diag.alerts.isNotEmpty()) {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Alertas recentes:",
+                text = "Alertas recentes (com carimbo de horário):",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary
             )

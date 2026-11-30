@@ -2,6 +2,7 @@ package com.example.data.telemetry
 
 import com.example.domain.ParsedOfferData
 import com.example.domain.RawNodeInfo
+import com.example.domain.UberOfferParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,11 +13,13 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 data class RealEventSnapshot(
+    val eventId: Long = 0L,
     val timestampFormatted: String = "--/-- --:--:--",
     val sourcePackage: String = "com.ubercab.driver",
     val eventTypeName: String = "AGUARDANDO",
     val processingState: String = "Aguardando eventos reais",
     val rootStrategy: String = "—",
+    val rootsFound: Int = 0,
     val nodesRead: Int = 0,
     val textCount: Int = 0,
     val descriptionCount: Int = 0,
@@ -24,6 +27,34 @@ data class RealEventSnapshot(
     val extractedDescriptions: List<String> = emptyList(),
     val nodeIdentifiers: List<String> = emptyList()
 )
+
+data class ReferenceTestSnapshot(
+    val isReferenceScreenActive: Boolean = false,
+    val eventsReceived: Long = 0L,
+    val lastEventType: String = "—",
+    val sourcePackage: String = "—",
+    val rootAvailable: Boolean = false,
+    val rootStrategy: String = "—",
+    val treeAvailable: Boolean = false,
+    val nodesCount: Int = 0,
+    val textsFound: List<String> = emptyList(),
+    val descriptionsFound: List<String> = emptyList(),
+    val identifiersFound: List<String> = emptyList(),
+    val readErrorsCount: Long = 0L,
+    val lastReadError: String = "Nenhum",
+    val processingTimeMs: Double = 0.0,
+    val timestampFormatted: String = "--/-- --:--:--",
+    val captureResult: String = "Aguardando disparo na Tela Controlada"
+) {
+    val isApproved: Boolean
+        get() = eventsReceived > 0 &&
+            rootAvailable &&
+            treeAvailable &&
+            nodesCount > 0 &&
+            textsFound.isNotEmpty() &&
+            descriptionsFound.isNotEmpty() &&
+            identifiersFound.any { it.contains("ref_") }
+}
 
 data class TechnicalLogEntry(
     val id: Long,
@@ -36,9 +67,16 @@ data class TechnicalLogEntry(
 
 data class DiagnosticsSnapshot(
     val totalEvents: Long = 0L,
+    val rootsIdentified: Long = 0L,
+    val treesTraversed: Long = 0L,
+    val totalNodesFound: Long = 0L,
+    val totalTextsCaptured: Long = 0L,
+    val totalDescriptionsCaptured: Long = 0L,
     val errors: Long = 0L,
     val discarded: Long = 0L,
     val lastReadError: String = "Nenhum",
+    val lastSourcePackage: String = "—",
+    val lastCaptureResult: String = "Aguardando",
     val windowContentChangedCount: Long = 0L,
     val windowStateChangedCount: Long = 0L,
     val viewScrolledCount: Long = 0L,
@@ -55,20 +93,36 @@ data class TelemetryState(
     val isPreservedOffer: Boolean = false,
     val lastValidOfferTimestamp: String? = null,
     val diagnostics: DiagnosticsSnapshot = DiagnosticsSnapshot(),
+    val referenceTest: ReferenceTestSnapshot = ReferenceTestSnapshot(),
     val logs: List<TechnicalLogEntry> = emptyList()
 )
 
 object AccessibilityTelemetryStore {
     private const val MAX_LOGS = 150
+    private val ptBrLocale = Locale.forLanguageTag("pt-BR")
     private val idGenerator = AtomicLong(1L)
-    private val dateTimeFmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale("pt", "BR"))
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale("pt", "BR"))
+    private val dateTimeFmt = SimpleDateFormat("dd/MM HH:mm:ss", ptBrLocale)
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", ptBrLocale)
 
     private val _state = MutableStateFlow(TelemetryState())
     val state: StateFlow<TelemetryState> = _state.asStateFlow()
 
     @Volatile
     private var lastUiCommitMillis = 0L
+
+    @Volatile
+    private var referenceModeActive = false
+
+    fun isReferenceModeActive(): Boolean = referenceModeActive
+
+    fun setReferenceModeActive(active: Boolean) {
+        referenceModeActive = active
+        _state.update { prev ->
+            prev.copy(
+                referenceTest = prev.referenceTest.copy(isReferenceScreenActive = active)
+            )
+        }
+    }
 
     fun setServiceConnected(connected: Boolean) {
         val now = System.currentTimeMillis()
@@ -81,7 +135,7 @@ object AccessibilityTelemetryStore {
                     timeFormatted = timeStr,
                     tag = "Serviço",
                     message = if (connected) {
-                        "Serviço de acessibilidade conectado (multi-janela + nós não-importantes ativos)."
+                        "Serviço de acessibilidade conectado (multi-janela + nós não-importantes + reciclagem segura ativos)."
                     } else {
                         "Serviço de acessibilidade desconectado."
                     },
@@ -93,10 +147,83 @@ object AccessibilityTelemetryStore {
         }
     }
 
+    fun recordReferenceEvent(
+        packageName: String,
+        eventTypeName: String,
+        rootStrategy: String,
+        rootsCount: Int,
+        rawNodes: List<RawNodeInfo>,
+        processingTimeMs: Double,
+        errorDetail: String?
+    ) {
+        val now = System.currentTimeMillis()
+        val dateTimeStr = synchronized(dateTimeFmt) { dateTimeFmt.format(Date(now)) }
+        val timeStr = synchronized(timeFmt) { timeFmt.format(Date(now)) }
+
+        val extractedTexts = rawNodes.mapNotNull { it.text?.trim()?.takeIf(String::isNotEmpty) }.distinct()
+        val extractedDescriptions = rawNodes.flatMap { node ->
+            listOfNotNull(
+                node.contentDescription?.trim()?.takeIf(String::isNotEmpty),
+                node.hintText?.trim()?.takeIf(String::isNotEmpty),
+                node.stateDescription?.trim()?.takeIf(String::isNotEmpty),
+                node.paneTitle?.trim()?.takeIf(String::isNotEmpty)
+            )
+        }.distinct()
+        val identifiers = rawNodes.map { it.formatIdentifierLine() }
+
+        val hasRoot = rootsCount > 0 && errorDetail == null
+        val hasTree = rawNodes.isNotEmpty()
+        val captureResult = when {
+            errorDetail != null -> "Falha: $errorDetail"
+            hasTree && extractedTexts.isNotEmpty() && extractedDescriptions.isNotEmpty() ->
+                "Captura de referência bem-sucedida (${rawNodes.size} nós)"
+            hasTree -> "Árvore parcial (${rawNodes.size} nós, ${extractedTexts.size} textos)"
+            else -> "Árvore vazia"
+        }
+
+        _state.update { prev ->
+            val prevRef = prev.referenceTest
+            val logEntry = TechnicalLogEntry(
+                id = idGenerator.getAndIncrement(),
+                timeFormatted = timeStr,
+                tag = "Referência",
+                message = "$packageName | $eventTypeName | raiz=$rootStrategy ($rootsCount) | " +
+                    "nós=${rawNodes.size}, textos=${extractedTexts.size}, desc=${extractedDescriptions.size} | " +
+                    "tempo=${formatMs(processingTimeMs)}" +
+                    if (errorDetail != null) " | erro=$errorDetail" else "",
+                isError = errorDetail != null,
+                isSuccess = errorDetail == null && extractedTexts.isNotEmpty()
+            )
+
+            prev.copy(
+                referenceTest = prevRef.copy(
+                    isReferenceScreenActive = referenceModeActive,
+                    eventsReceived = prevRef.eventsReceived + 1,
+                    lastEventType = eventTypeName,
+                    sourcePackage = packageName,
+                    rootAvailable = hasRoot,
+                    rootStrategy = rootStrategy,
+                    treeAvailable = hasTree,
+                    nodesCount = rawNodes.size,
+                    textsFound = extractedTexts,
+                    descriptionsFound = extractedDescriptions,
+                    identifiersFound = identifiers,
+                    readErrorsCount = prevRef.readErrorsCount + if (errorDetail != null) 1 else 0,
+                    lastReadError = errorDetail ?: prevRef.lastReadError,
+                    processingTimeMs = processingTimeMs,
+                    timestampFormatted = dateTimeStr,
+                    captureResult = captureResult
+                ),
+                logs = prependLog(prev.logs, logEntry)
+            )
+        }
+    }
+
     fun recordAccessibilityEvent(
         packageName: String,
         eventTypeName: String,
         rootStrategy: String,
+        rootsCount: Int,
         rawNodes: List<RawNodeInfo>,
         parsedOffer: ParsedOfferData,
         readLatencyMs: Double,
@@ -125,13 +252,19 @@ object AccessibilityTelemetryStore {
 
         // Throttle noisy empty WINDOW_CONTENT_CHANGED events to prevent UI lag spikes
         if (!isSignificantFrame && errorDetail == null && now - lastUiCommitMillis < throttleUiMs) {
-            // Still update counters in background without forcing full UI log flood
             _state.update { prev ->
                 val diag = prev.diagnostics
                 prev.copy(
                     diagnostics = diag.copy(
                         totalEvents = diag.totalEvents + 1,
+                        rootsIdentified = diag.rootsIdentified + rootsCount,
+                        treesTraversed = diag.treesTraversed + if (rawNodes.isNotEmpty()) 1 else 0,
+                        totalNodesFound = diag.totalNodesFound + rawNodes.size,
+                        totalTextsCaptured = diag.totalTextsCaptured + extractedTexts.size,
+                        totalDescriptionsCaptured = diag.totalDescriptionsCaptured + extractedDescriptions.size,
                         discarded = diag.discarded + 1,
+                        lastSourcePackage = packageName,
+                        lastCaptureResult = "Descartado por throttle ($eventTypeName)",
                         windowContentChangedCount = diag.windowContentChangedCount + if (eventTypeName == "WINDOW_CONTENT_CHANGED") 1 else 0,
                         windowStateChangedCount = diag.windowStateChangedCount + if (eventTypeName == "WINDOW_STATE_CHANGED") 1 else 0,
                         viewScrolledCount = diag.viewScrolledCount + if (eventTypeName == "VIEW_SCROLLED") 1 else 0
@@ -143,6 +276,7 @@ object AccessibilityTelemetryStore {
 
         val uiStartNs = System.nanoTime()
         lastUiCommitMillis = now
+        val eventId = idGenerator.getAndIncrement()
 
         val processingState = when {
             errorDetail != null -> "Dados insuficientes"
@@ -157,18 +291,23 @@ object AccessibilityTelemetryStore {
             val isNoRoot = errorDetail != null && rawNodes.isEmpty()
             val isNoText = rawNodes.isNotEmpty() && !hasData
 
-            val newAlerts = buildList {
+            val stamp = "$timeStr | $packageName | #$eventId"
+            val currentEventAlerts = buildList {
                 if (isNoRoot) {
-                    add("Leitura interrompida: $errorDetail")
-                    add("Evento sem raiz acessível: Evento $eventTypeName ($packageName) recebido sem raiz acessível.")
+                    add("[$stamp] Leitura interrompida: $errorDetail")
+                    add("[$stamp] Evento sem raiz acessível: $eventTypeName recebido sem raiz acessível.")
                 } else if (isNoText) {
-                    add("Texto indisponível na árvore: Nenhum texto acessível encontrado (${rawNodes.size} nós).")
-                }
-                if (isNoRoot || isNoText) {
-                    // Keep up to 3 alerts
+                    add("[$stamp] Texto indisponível na árvore: Nenhum texto acessível encontrado (${rawNodes.size} nós).")
                 } else if (parsedOffer.parsedCount > 0) {
-                    add("Leitura ativa via $rootStrategy: ${parsedOffer.parsedCount}/7 campos identificados.")
+                    add("[$stamp] Leitura ativa via $rootStrategy: ${parsedOffer.parsedCount}/7 campos identificados.")
                 }
+            }
+
+            // Preserve chronological history of up to 4 most recent stamped alerts instead of mixing un-stamped stale alerts
+            val mergedAlerts = if (currentEventAlerts.isNotEmpty()) {
+                (currentEventAlerts + oldDiag.alerts).take(4)
+            } else {
+                oldDiag.alerts
             }
 
             val shouldKeepPreviousOffer = preserveLastValidOffer &&
@@ -187,7 +326,7 @@ object AccessibilityTelemetryStore {
             updatedLogs = prependLog(
                 updatedLogs,
                 TechnicalLogEntry(
-                    id = idGenerator.getAndIncrement(),
+                    id = eventId,
                     timeFormatted = timeStr,
                     tag = "Leitura",
                     message = summaryMsg,
@@ -202,7 +341,7 @@ object AccessibilityTelemetryStore {
                         id = idGenerator.getAndIncrement(),
                         timeFormatted = timeStr,
                         tag = "Leitura",
-                        message = errorDetail,
+                        message = "[$packageName | $eventTypeName] $errorDetail",
                         isError = true,
                         isSuccess = false
                     )
@@ -213,11 +352,13 @@ object AccessibilityTelemetryStore {
 
             prev.copy(
                 lastEvent = RealEventSnapshot(
+                    eventId = eventId,
                     timestampFormatted = dateTimeStr,
                     sourcePackage = packageName,
                     eventTypeName = eventTypeName,
                     processingState = processingState,
                     rootStrategy = rootStrategy,
+                    rootsFound = rootsCount,
                     nodesRead = rawNodes.size,
                     textCount = extractedTexts.size,
                     descriptionCount = extractedDescriptions.size,
@@ -230,13 +371,20 @@ object AccessibilityTelemetryStore {
                 lastValidOfferTimestamp = nextValidTime,
                 diagnostics = oldDiag.copy(
                     totalEvents = oldDiag.totalEvents + 1,
+                    rootsIdentified = oldDiag.rootsIdentified + rootsCount,
+                    treesTraversed = oldDiag.treesTraversed + if (rawNodes.isNotEmpty()) 1 else 0,
+                    totalNodesFound = oldDiag.totalNodesFound + rawNodes.size,
+                    totalTextsCaptured = oldDiag.totalTextsCaptured + extractedTexts.size,
+                    totalDescriptionsCaptured = oldDiag.totalDescriptionsCaptured + extractedDescriptions.size,
                     errors = oldDiag.errors + if (errorDetail != null || isNoText) 1 else 0,
                     discarded = oldDiag.discarded + if (isNoRoot || isNoText) 1 else 0,
-                    lastReadError = errorDetail ?: if (isNoText) "Nenhum texto acessível (${rawNodes.size} nós)" else oldDiag.lastReadError,
+                    lastReadError = errorDetail ?: if (isNoText) "[$timeStr] Nenhum texto acessível (${rawNodes.size} nós)" else oldDiag.lastReadError,
+                    lastSourcePackage = packageName,
+                    lastCaptureResult = processingState,
                     windowContentChangedCount = oldDiag.windowContentChangedCount + if (eventTypeName == "WINDOW_CONTENT_CHANGED") 1 else 0,
                     windowStateChangedCount = oldDiag.windowStateChangedCount + if (eventTypeName == "WINDOW_STATE_CHANGED") 1 else 0,
                     viewScrolledCount = oldDiag.viewScrolledCount + if (eventTypeName == "VIEW_SCROLLED") 1 else 0,
-                    alerts = if (newAlerts.isNotEmpty()) newAlerts else oldDiag.alerts,
+                    alerts = mergedAlerts,
                     readLatencyMs = readLatencyMs,
                     parserLatencyMs = parserLatencyMs,
                     uiLatencyMs = uiMs
@@ -259,12 +407,13 @@ object AccessibilityTelemetryStore {
                 isVisibleToUser = true
             )
         }
-        val parsed = com.example.domain.UberOfferParser.parseFromNodes(nodes)
+        val parsed = UberOfferParser.parseFromNodes(nodes)
         val parserMs = (System.nanoTime() - startNs) / 1_000_000.0
         recordAccessibilityEvent(
             packageName = "com.ubercab.driver (simulação offline)",
             eventTypeName = "TESTE_PARSER",
             rootStrategy = "Entrada manual",
+            rootsCount = 1,
             rawNodes = nodes,
             parsedOffer = parsed,
             readLatencyMs = 0.05,
@@ -275,13 +424,26 @@ object AccessibilityTelemetryStore {
         )
     }
 
+    fun resetReferenceTest() {
+        _state.update { prev ->
+            prev.copy(
+                referenceTest = ReferenceTestSnapshot(
+                    isReferenceScreenActive = referenceModeActive
+                )
+            )
+        }
+    }
+
     fun clearLogs() {
         _state.update { it.copy(logs = emptyList()) }
     }
 
     fun resetDiagnostics() {
         _state.update { prev ->
-            TelemetryState(serviceConnected = prev.serviceConnected)
+            TelemetryState(
+                serviceConnected = prev.serviceConnected,
+                logs = prev.logs
+            )
         }
     }
 
@@ -295,5 +457,5 @@ object AccessibilityTelemetryStore {
         return next
     }
 
-    private fun formatMs(ms: Double): String = String.format(Locale("pt", "BR"), "%.2fms", ms)
+    private fun formatMs(ms: Double): String = String.format(ptBrLocale, "%.2fms", ms)
 }

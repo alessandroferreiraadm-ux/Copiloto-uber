@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="ref_root_container" type="id" />
+    <item name="ref_offer_title" type="id" />
+    <item name="ref_offer_value" type="id" />
+    <item name="ref_offer_pickup" type="id" />
+    <item name="ref_offer_trip" type="id" />
+    <item name="ref_offer_origin" type="id" />
+    <item name="ref_offer_destination" type="id" />
+    <item name="ref_offer_badge" type="id" />
+</resources>
