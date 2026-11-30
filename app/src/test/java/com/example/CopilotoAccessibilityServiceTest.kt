@@ -28,6 +28,7 @@ class CopilotoAccessibilityServiceTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        AccessibilityTelemetryStore.resetForTests()
         AccessibilityTelemetryStore.clearLogs()
         AccessibilityTelemetryStore.resetDiagnostics()
         AccessibilityTelemetryStore.resetReferenceTest()

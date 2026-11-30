@@ -2,25 +2,55 @@ package com.example.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.Display
 import com.example.data.prefs.UserSettingsRepository
 import com.example.data.prefs.WorkbenchSettings
 import com.example.data.telemetry.AccessibilityTelemetryStore
+import com.example.data.telemetry.WindowMetadataSnapshot
+import com.example.domain.OfferSource
 import com.example.domain.RawNodeInfo
 import com.example.domain.UberOfferParser
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.IdentityHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicLong
+
+internal class ScreenshotDebouncer(private val debounceMs: Long = 1_500L) {
+    private var lastAcceptedAt = Long.MIN_VALUE
+
+    @Synchronized
+    fun tryAcquire(nowMillis: Long): Boolean {
+        if (lastAcceptedAt != Long.MIN_VALUE && nowMillis - lastAcceptedAt < debounceMs) return false
+        lastAcceptedAt = nowMillis
+        return true
+    }
+}
 
 class CopilotoAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val screenshotDebouncer = ScreenshotDebouncer()
+    private val eventSequence = AtomicLong(AccessibilityTelemetryStore.state.value.activeOfferSequence)
+    private val textRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val mainExecutor = Executor { command -> Handler(Looper.getMainLooper()).post(command) }
+    private val backgroundExecutor = Executor { command ->
+        serviceScope.launch(Dispatchers.Default) { command.run() }
+    }
 
     @Volatile
     private var currentSettings = WorkbenchSettings()
@@ -34,9 +64,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
         serviceScope.launch {
             settingsRepo.settingsFlow.collect { updated ->
                 currentSettings = updated
-                if (isServiceBound) {
-                    applyServiceFlags(updated)
-                }
+                if (isServiceBound) applyServiceFlags(updated)
             }
         }
     }
@@ -53,47 +81,46 @@ class CopilotoAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         val targetPkg = currentSettings.targetPackage
         val selfPkg = applicationContext.packageName
-
         val isTargetApp = pkg == targetPkg
         val isReferenceCandidate = pkg == selfPkg && AccessibilityTelemetryStore.isReferenceModeActive()
         if (!isTargetApp && !isReferenceCandidate) return
 
-        val readStartNs = System.nanoTime()
-        val eventName = runCatching {
-            AccessibilityEvent.eventTypeToString(event.eventType).removePrefix("TYPE_")
-        }.getOrDefault("EVENT_${event.eventType}")
+        if (isReferenceCandidate) {
+            processReferenceEvent(event, pkg)
+            return
+        }
 
+        val captureSequence = eventSequence.incrementAndGet()
+        val readStartNs = System.nanoTime()
+        val eventName = eventName(event)
         val nodesToRecycle = IdentityHashMap<AccessibilityNodeInfo, Boolean>()
-        val resolution = resolveTargetRoots(event, pkg, nodesToRecycle)
+        val activeWindows = runCatching { windows }.getOrDefault(emptyList())
+        AccessibilityTelemetryStore.recordWindowMetadata(collectWindowMetadata(activeWindows, targetPkg))
+        val resolution = try {
+            resolveTargetRoots(event, targetPkg, nodesToRecycle, activeWindows)
+        } finally {
+            safeRecycleWindows(activeWindows)
+        }
+
+        maybeCaptureScreenshot(event, captureSequence)
 
         if (resolution.roots.isEmpty()) {
             safeRecycleAll(nodesToRecycle)
             val readMs = (System.nanoTime() - readStartNs) / 1_000_000.0
-            if (isReferenceCandidate) {
-                AccessibilityTelemetryStore.recordReferenceEvent(
-                    packageName = pkg,
-                    eventTypeName = eventName,
-                    rootStrategy = "Nenhuma raiz",
-                    rootsCount = 0,
-                    rawNodes = emptyList(),
-                    processingTimeMs = readMs,
-                    errorDetail = "Evento sem raiz acessível"
-                )
-            } else {
-                AccessibilityTelemetryStore.recordAccessibilityEvent(
-                    packageName = pkg,
-                    eventTypeName = eventName,
-                    rootStrategy = "Nenhuma raiz",
-                    rootsCount = 0,
-                    rawNodes = emptyList(),
-                    parsedOffer = UberOfferParser.parseFromNodes(emptyList()),
-                    readLatencyMs = readMs,
-                    parserLatencyMs = 0.0,
-                    errorDetail = "Evento sem raiz acessível",
-                    preserveLastValidOffer = currentSettings.preserveLastValidOffer,
-                    throttleUiMs = currentSettings.throttleUiMs
-                )
-            }
+            AccessibilityTelemetryStore.recordAccessibilityEvent(
+                packageName = pkg,
+                eventTypeName = eventName,
+                rootStrategy = "Nenhuma raiz",
+                rootsCount = 0,
+                rawNodes = emptyList(),
+                parsedOffer = UberOfferParser.parseFromNodes(emptyList(), OfferSource.ACCESSIBILITY),
+                readLatencyMs = readMs,
+                parserLatencyMs = 0.0,
+                errorDetail = "Evento sem raiz acessível",
+                preserveLastValidOffer = currentSettings.preserveLastValidOffer,
+                throttleUiMs = currentSettings.throttleUiMs,
+                captureSequence = captureSequence
+            )
             return
         }
 
@@ -107,31 +134,9 @@ class CopilotoAccessibilityService : AccessibilityService() {
         }
         val readMs = (System.nanoTime() - readStartNs) / 1_000_000.0
 
-        if (isReferenceCandidate) {
-            // Only commit reference captures that come from the controlled reference container or active reference screen
-            val hasRefNodes = collectedNodes.any {
-                it.viewIdResourceName?.contains("ref_") == true ||
-                    it.text?.contains("Oferta Referência Copiloto") == true ||
-                    it.contentDescription?.contains("Cartão de teste controlado") == true
-            }
-            if (hasRefNodes || collectedNodes.isNotEmpty()) {
-                AccessibilityTelemetryStore.recordReferenceEvent(
-                    packageName = pkg,
-                    eventTypeName = eventName,
-                    rootStrategy = resolution.strategyLabel,
-                    rootsCount = resolution.roots.size,
-                    rawNodes = collectedNodes,
-                    processingTimeMs = readMs,
-                    errorDetail = if (collectedNodes.isEmpty()) "Árvore vazia na referência" else null
-                )
-            }
-            return
-        }
-
         val parseStartNs = System.nanoTime()
-        val parsed = UberOfferParser.parseFromNodes(collectedNodes)
+        val parsed = UberOfferParser.parseFromNodes(collectedNodes, OfferSource.ACCESSIBILITY)
         val parseMs = (System.nanoTime() - parseStartNs) / 1_000_000.0
-
         val errorMsg = if (collectedNodes.isEmpty()) {
             "Árvore vazia retornada (${resolution.strategyLabel})"
         } else null
@@ -147,8 +152,137 @@ class CopilotoAccessibilityService : AccessibilityService() {
             parserLatencyMs = parseMs,
             errorDetail = errorMsg,
             preserveLastValidOffer = currentSettings.preserveLastValidOffer,
-            throttleUiMs = currentSettings.throttleUiMs
+            throttleUiMs = currentSettings.throttleUiMs,
+            captureSequence = captureSequence
         )
+    }
+
+    private fun processReferenceEvent(event: AccessibilityEvent, packageName: String) {
+        val startNs = System.nanoTime()
+        val nodesToRecycle = IdentityHashMap<AccessibilityNodeInfo, Boolean>()
+        val roots = resolveTargetRoots(event, packageName, nodesToRecycle, emptyList())
+        val collectedNodes = ArrayList<RawNodeInfo>(32)
+        try {
+            roots.roots.forEach { traverseNodeTree(it, 0, collectedNodes, nodesToRecycle) }
+        } finally {
+            safeRecycleAll(nodesToRecycle)
+        }
+        val readMs = (System.nanoTime() - startNs) / 1_000_000.0
+        AccessibilityTelemetryStore.recordReferenceEvent(
+            packageName = packageName,
+            eventTypeName = eventName(event),
+            rootStrategy = roots.strategyLabel,
+            rootsCount = roots.roots.size,
+            rawNodes = collectedNodes,
+            processingTimeMs = readMs,
+            errorDetail = if (collectedNodes.isEmpty()) "Árvore vazia na referência" else null
+        )
+    }
+
+    private fun eventName(event: AccessibilityEvent): String = runCatching {
+        AccessibilityEvent.eventTypeToString(event.eventType).removePrefix("TYPE_")
+    }.getOrDefault("EVENT_${event.eventType}")
+
+    private fun maybeCaptureScreenshot(event: AccessibilityEvent, sequence: Long) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val captureEvent = event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        if (!captureEvent || !screenshotDebouncer.tryAcquire(SystemClock.uptimeMillis())) return
+
+        runCatching {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val bitmap = runCatching {
+                        val hardwareBuffer = screenshot.hardwareBuffer
+                        try {
+                            Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshot.colorSpace)
+                                ?.copy(Bitmap.Config.ARGB_8888, false)
+                        } finally {
+                            hardwareBuffer.close()
+                        }
+                    }.getOrNull()
+                    if (bitmap == null) {
+                        AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                            "Screenshot recebido, mas não foi possível converter para Bitmap.", true
+                        )
+                        return
+                    }
+
+                    val image = runCatching { InputImage.fromBitmap(bitmap, 0) }.getOrNull()
+                    if (image == null) {
+                        bitmap.recycle()
+                        AccessibilityTelemetryStore.recordCaptureDiagnostic("Falha ao criar InputImage do screenshot.", true)
+                        return
+                    }
+
+                    runCatching { textRecognizer.process(image) }
+                        .onFailure { error ->
+                            bitmap.recycle()
+                            AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                                "Falha ao iniciar OCR local: ${error.message ?: error.javaClass.simpleName}", true
+                            )
+                        }
+                        .onSuccess { task ->
+                            task.addOnSuccessListener(backgroundExecutor) { recognizedText ->
+                                val lines = recognizedText.textBlocks.flatMap { block ->
+                                    block.lines.map { it.text.trim() }.filter { it.isNotEmpty() }
+                                }.distinct()
+                                val parseStartNs = System.nanoTime()
+                                val parsed = UberOfferParser.parseFromRawLines(lines, OfferSource.LOCAL_OCR)
+                                val parseMs = (System.nanoTime() - parseStartNs) / 1_000_000.0
+                                val rawNodes = lines.mapIndexed { index, line ->
+                                    RawNodeInfo(
+                                        text = line,
+                                        contentDescription = null,
+                                        viewIdResourceName = "ocr_line_$index",
+                                        className = "MLKitTextLine",
+                                        depth = 0
+                                    )
+                                }
+                                AccessibilityTelemetryStore.recordAccessibilityEvent(
+                                    packageName = currentSettings.targetPackage,
+                                    eventTypeName = "OCR_LOCAL_RESULTADO",
+                                    rootStrategy = "Screenshot em memória → ML Kit local",
+                                    rootsCount = 0,
+                                    rawNodes = rawNodes,
+                                    parsedOffer = parsed,
+                                    readLatencyMs = 0.0,
+                                    parserLatencyMs = parseMs,
+                                    errorDetail = if (parsed.isValidOffer) null else "OCR local sem valor total de oferta",
+                                    preserveLastValidOffer = true,
+                                    throttleUiMs = 0,
+                                    captureSequence = sequence
+                                )
+                                AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                                    if (parsed.isValidOffer) {
+                                        "OCR Local identificou ${parsed.offerValue}; ${parsed.serviceCategory ?: "categoria não identificada"}."
+                                    } else {
+                                        "OCR Local processou ${lines.size} linhas; nenhuma oferta válida identificada."
+                                    },
+                                    isError = !parsed.isValidOffer
+                                )
+                            }
+                            task.addOnFailureListener(backgroundExecutor) { error ->
+                                AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                                    "Falha no OCR local: ${error.message ?: error.javaClass.simpleName}", true
+                                )
+                            }
+                            task.addOnCompleteListener(backgroundExecutor) { bitmap.recycle() }
+                        }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                        "takeScreenshot falhou (código $errorCode).", true
+                    )
+                }
+            })
+        }.onFailure { error ->
+            AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                "Não foi possível solicitar screenshot: ${error.message ?: error.javaClass.simpleName}", true
+            )
+        }
     }
 
     override fun onInterrupt() {
@@ -165,18 +299,20 @@ class CopilotoAccessibilityService : AccessibilityService() {
         isServiceBound = false
         AccessibilityTelemetryStore.setServiceConnected(false)
         serviceScope.cancel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) runCatching { textRecognizer.close() }
         super.onDestroy()
     }
 
     private fun applyServiceFlags(settings: WorkbenchSettings) {
         runCatching {
             val info = serviceInfo ?: return
-            var flags = AccessibilityServiceInfo.DEFAULT or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+            // Keep window retrieval enabled for mandatory window metadata telemetry;
+            // inspectAllWindows still controls whether all roots are traversed.
+            var flags = AccessibilityServiceInfo.DEFAULT or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             if (settings.includeNotImportantViews) {
                 flags = flags or AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
-            }
-            if (settings.inspectAllWindows) {
-                flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             }
             info.flags = flags
             info.packageNames = arrayOf(settings.targetPackage, applicationContext.packageName)
@@ -189,21 +325,56 @@ class CopilotoAccessibilityService : AccessibilityService() {
         val strategyLabel: String
     )
 
+    private fun collectWindowMetadata(
+        activeWindows: List<AccessibilityWindowInfo>,
+        targetPackage: String
+    ): List<WindowMetadataSnapshot> {
+        val toRecycle = IdentityHashMap<AccessibilityNodeInfo, Boolean>()
+        return try {
+            activeWindows.mapNotNull { window ->
+                val root = runCatching { window.root }.getOrNull() ?: return@mapNotNull null
+                toRecycle[root] = true
+                val packageName = runCatching { root.packageName?.toString() }.getOrNull() ?: return@mapNotNull null
+                if (packageName != targetPackage) return@mapNotNull null
+                val sensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    runCatching { root.isAccessibilityDataSensitive }.getOrNull()
+                } else null
+                WindowMetadataSnapshot(
+                    type = windowTypeName(window.type),
+                    layer = runCatching { window.layer }.getOrDefault(-1),
+                    packageName = packageName,
+                    childCount = runCatching { window.childCount }.getOrDefault(0),
+                    accessibilityDataSensitive = sensitive
+                )
+            }
+        } finally {
+            safeRecycleAll(toRecycle)
+        }
+    }
+
+    private fun windowTypeName(type: Int): String = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> "TYPE_APPLICATION"
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "TYPE_INPUT_METHOD"
+        AccessibilityWindowInfo.TYPE_SYSTEM -> "TYPE_SYSTEM"
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "TYPE_ACCESSIBILITY_OVERLAY"
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "TYPE_SPLIT_SCREEN_DIVIDER"
+        else -> "TYPE_UNKNOWN($type)"
+    }
+
     private fun resolveTargetRoots(
         event: AccessibilityEvent,
         targetPkg: String,
-        nodesToRecycle: IdentityHashMap<AccessibilityNodeInfo, Boolean>
+        nodesToRecycle: IdentityHashMap<AccessibilityNodeInfo, Boolean>,
+        activeWindows: List<AccessibilityWindowInfo>
     ): RootResolution {
         val seenWindowIds = HashSet<Int>()
         val roots = ArrayList<AccessibilityNodeInfo>(3)
         val strategies = ArrayList<String>(3)
 
-        // 1. Inspect all interactive windows (bottom sheets, overlays, trip radar cards)
         if (currentSettings.inspectAllWindows) {
-            val allWindows: List<AccessibilityWindowInfo> = runCatching { windows }.getOrDefault(emptyList())
             var windowRootsCount = 0
-            for (win in allWindows) {
-                val winRoot = runCatching { win.root }.getOrNull() ?: continue
+            for (window in activeWindows) {
+                val winRoot = runCatching { window.root }.getOrNull() ?: continue
                 if (winRoot.packageName?.toString() == targetPkg) {
                     val winId = runCatching { winRoot.windowId }.getOrDefault(-1)
                     val isNew = if (winId != -1) seenWindowIds.add(winId) else !nodesToRecycle.containsKey(winRoot)
@@ -211,19 +382,12 @@ class CopilotoAccessibilityService : AccessibilityService() {
                         nodesToRecycle[winRoot] = true
                         roots += winRoot
                         windowRootsCount++
-                    } else {
-                        nodesToRecycle[winRoot] = true
-                    }
-                } else {
-                    nodesToRecycle[winRoot] = true
-                }
+                    } else nodesToRecycle[winRoot] = true
+                } else nodesToRecycle[winRoot] = true
             }
-            if (windowRootsCount > 0) {
-                strategies += "windows($windowRootsCount)"
-            }
+            if (windowRootsCount > 0) strategies += "windows($windowRootsCount)"
         }
 
-        // 2. Fallback to rootInActiveWindow
         val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
         if (activeRoot != null) {
             if (activeRoot.packageName?.toString() == targetPkg) {
@@ -233,15 +397,10 @@ class CopilotoAccessibilityService : AccessibilityService() {
                     nodesToRecycle[activeRoot] = true
                     roots += activeRoot
                     strategies += "rootInActiveWindow"
-                } else {
-                    nodesToRecycle[activeRoot] = true
-                }
-            } else {
-                nodesToRecycle[activeRoot] = true
-            }
+                } else nodesToRecycle[activeRoot] = true
+            } else nodesToRecycle[activeRoot] = true
         }
 
-        // 3. Fallback to event.source & walk up to window root
         val eventSource = runCatching { event.source }.getOrNull()
         if (eventSource != null) {
             if (eventSource.packageName?.toString() == targetPkg) {
@@ -262,13 +421,10 @@ class CopilotoAccessibilityService : AccessibilityService() {
                         strategies += "event.source"
                     }
                 }
-            } else {
-                nodesToRecycle[eventSource] = true
-            }
+            } else nodesToRecycle[eventSource] = true
         }
 
-        val strategyLabel = if (strategies.isEmpty()) "Sem raiz" else strategies.joinToString("+")
-        return RootResolution(roots, strategyLabel)
+        return RootResolution(roots, if (strategies.isEmpty()) "Sem raiz" else strategies.joinToString("+"))
     }
 
     private fun traverseNodeTree(
@@ -278,18 +434,9 @@ class CopilotoAccessibilityService : AccessibilityService() {
         toRecycle: IdentityHashMap<AccessibilityNodeInfo, Boolean>
     ) {
         if (depth > MAX_TREE_DEPTH || out.size >= MAX_NODES_PER_EVENT) return
-
-        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching { node.hintText?.toString() }.getOrNull()
-        } else null
-
-        val paneTitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching { node.paneTitle?.toString() }.getOrNull()
-        } else null
-
-        val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { node.stateDescription?.toString() }.getOrNull()
-        } else null
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) runCatching { node.hintText?.toString() }.getOrNull() else null
+        val paneTitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { node.paneTitle?.toString() }.getOrNull() else null
+        val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) runCatching { node.stateDescription?.toString() }.getOrNull() else null
 
         out += RawNodeInfo(
             text = runCatching { node.text?.toString() }.getOrNull(),
@@ -304,16 +451,15 @@ class CopilotoAccessibilityService : AccessibilityService() {
         )
 
         val childCount = runCatching { node.childCount }.getOrDefault(0)
-        for (i in 0 until childCount) {
+        for (index in 0 until childCount) {
             if (out.size >= MAX_NODES_PER_EVENT) break
-            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            val child = runCatching { node.getChild(index) }.getOrNull() ?: continue
             toRecycle[child] = true
             traverseNodeTree(child, depth + 1, out, toRecycle)
         }
     }
 
     private fun safeRecycleAll(nodes: IdentityHashMap<AccessibilityNodeInfo, Boolean>) {
-        // From Android 14 (API 34) onward, AccessibilityNodeInfo.recycle() is a no-op / deprecated.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             nodes.clear()
             return
@@ -323,6 +469,14 @@ class CopilotoAccessibilityService : AccessibilityService() {
             runCatching { node.recycle() }
         }
         nodes.clear()
+    }
+
+    private fun safeRecycleWindows(windows: List<AccessibilityWindowInfo>) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        windows.forEach { window ->
+            @Suppress("DEPRECATION")
+            runCatching { window.recycle() }
+        }
     }
 
     companion object {

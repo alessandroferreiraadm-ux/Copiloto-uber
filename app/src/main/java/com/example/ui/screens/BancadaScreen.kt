@@ -404,6 +404,17 @@ private fun SectionBLastRealEventCard(telemetry: TelemetryState) {
         KeyValueRow("Estratégia de raiz", "${last.rootStrategy} (${last.rootsFound} raiz/es)")
         KeyValueRow("Nós / Textos / Desc.", "${last.nodesRead} nós • ${last.textCount} textos • ${last.descriptionCount} desc.")
         KeyValueRow("Processamento", last.processingState, valueColor = statusColor)
+        if (telemetry.windowMetadata.isEmpty()) {
+            KeyValueRow("Janelas do motorista", "Nenhuma identificada neste evento")
+        } else {
+            telemetry.windowMetadata.forEachIndexed { index, window ->
+                KeyValueRow(
+                    "Janela ${index + 1}",
+                    "${window.type} • layer=${window.layer} • packageName=${window.packageName} • " +
+                        "childCount=${window.childCount} • accessibilityDataSensitive=${window.accessibilityDataSensitive?.toString() ?: "indisponível"}"
+                )
+            }
+        }
     }
 }
 
@@ -468,6 +479,9 @@ private fun SectionDParsedOfferCard(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
+        KeyValueRow("Fonte", offer.source.displayName)
+        KeyValueRow("Categoria", offer.serviceCategory ?: "NÃO DISPONÍVEL")
+        KeyValueRow("Valor adicional/dinâmico", offer.additionalValue ?: "NÃO DISPONÍVEL")
         KeyValueRow("Distância até embarque", offer.pickupDistance ?: "NÃO DISPONÍVEL")
         KeyValueRow("Distância da viagem", offer.tripDistance ?: "NÃO DISPONÍVEL")
         KeyValueRow("Tempo até embarque", offer.pickupTime ?: "NÃO DISPONÍVEL")

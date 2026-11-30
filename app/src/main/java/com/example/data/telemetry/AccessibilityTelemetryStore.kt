@@ -3,6 +3,7 @@ package com.example.data.telemetry
 import com.example.domain.ParsedOfferData
 import com.example.domain.RawNodeInfo
 import com.example.domain.UberOfferParser
+import com.example.domain.OfferSource
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +27,14 @@ data class RealEventSnapshot(
     val extractedTexts: List<String> = emptyList(),
     val extractedDescriptions: List<String> = emptyList(),
     val nodeIdentifiers: List<String> = emptyList()
+)
+
+data class WindowMetadataSnapshot(
+    val type: String,
+    val layer: Int,
+    val packageName: String,
+    val childCount: Int,
+    val accessibilityDataSensitive: Boolean?
 )
 
 data class ReferenceTestSnapshot(
@@ -90,8 +99,10 @@ data class TelemetryState(
     val serviceConnected: Boolean = false,
     val lastEvent: RealEventSnapshot = RealEventSnapshot(),
     val activeOffer: ParsedOfferData = ParsedOfferData(),
+    val activeOfferSequence: Long = 0L,
     val isPreservedOffer: Boolean = false,
     val lastValidOfferTimestamp: String? = null,
+    val windowMetadata: List<WindowMetadataSnapshot> = emptyList(),
     val diagnostics: DiagnosticsSnapshot = DiagnosticsSnapshot(),
     val referenceTest: ReferenceTestSnapshot = ReferenceTestSnapshot(),
     val logs: List<TechnicalLogEntry> = emptyList()
@@ -219,6 +230,50 @@ object AccessibilityTelemetryStore {
         }
     }
 
+    fun recordWindowMetadata(windows: List<WindowMetadataSnapshot>) {
+        val targetWindows = windows.filter { it.packageName == "com.ubercab.driver" }
+        val timeStr = synchronized(timeFmt) { timeFmt.format(Date()) }
+        _state.update { prev ->
+            val entries = if (targetWindows.isNotEmpty() && targetWindows != prev.windowMetadata) {
+                targetWindows.map { window ->
+                    TechnicalLogEntry(
+                        id = idGenerator.getAndIncrement(),
+                        timeFormatted = timeStr,
+                        tag = "Janelas",
+                        message = "window.type=${window.type} | layer=${window.layer} | " +
+                            "packageName=${window.packageName} | childCount=${window.childCount} | " +
+                            "accessibilityDataSensitive=${window.accessibilityDataSensitive?.toString() ?: "indisponível (Android < 14)"}",
+                        isError = false,
+                        isSuccess = true
+                    )
+                }
+            } else emptyList()
+            prev.copy(
+                windowMetadata = targetWindows,
+                logs = entries.asReversed().fold(prev.logs) { logs, entry -> prependLog(logs, entry) }
+            )
+        }
+    }
+
+    fun recordCaptureDiagnostic(message: String, isError: Boolean = false) {
+        val timeStr = synchronized(timeFmt) { timeFmt.format(Date()) }
+        _state.update { prev ->
+            prev.copy(
+                logs = prependLog(
+                    prev.logs,
+                    TechnicalLogEntry(
+                        id = idGenerator.getAndIncrement(),
+                        timeFormatted = timeStr,
+                        tag = "Captura/OCR",
+                        message = message,
+                        isError = isError,
+                        isSuccess = !isError
+                    )
+                )
+            )
+        }
+    }
+
     fun recordAccessibilityEvent(
         packageName: String,
         eventTypeName: String,
@@ -230,7 +285,8 @@ object AccessibilityTelemetryStore {
         parserLatencyMs: Double,
         errorDetail: String?,
         preserveLastValidOffer: Boolean,
-        throttleUiMs: Int
+        throttleUiMs: Int,
+        captureSequence: Long = 0L
     ) {
         val now = System.currentTimeMillis()
         val dateTimeStr = synchronized(dateTimeFmt) { dateTimeFmt.format(Date(now)) }
@@ -310,18 +366,34 @@ object AccessibilityTelemetryStore {
                 oldDiag.alerts
             }
 
-            val shouldKeepPreviousOffer = preserveLastValidOffer &&
-                parsedOffer.parsedCount == 0 &&
-                prev.activeOffer.parsedCount > 0
+            val hasPreviousValidOffer = prev.activeOffer.isValidOffer
+            val incomingValid = parsedOffer.isValidOffer && captureSequence >= prev.activeOfferSequence
+            val isSameOfferValue = parsedOffer.offerValue == prev.activeOffer.offerValue
+            val incomingIsWeaker = incomingValid && hasPreviousValidOffer && isSameOfferValue &&
+                parsedOffer.parsedCount < prev.activeOffer.parsedCount
+            val shouldKeepPreviousOffer = hasPreviousValidOffer && (!incomingValid || incomingIsWeaker)
+            val acceptIncomingOffer = incomingValid && !incomingIsWeaker
 
-            val nextOffer = if (shouldKeepPreviousOffer) prev.activeOffer else parsedOffer
+            val nextOffer = if (acceptIncomingOffer) parsedOffer else prev.activeOffer
             val nextPreserved = shouldKeepPreviousOffer
-            val nextValidTime = if (parsedOffer.parsedCount > 0) dateTimeStr else prev.lastValidOfferTimestamp
+            val nextValidTime = if (acceptIncomingOffer) dateTimeStr else prev.lastValidOfferTimestamp
+            val nextOfferSequence = if (acceptIncomingOffer) captureSequence else prev.activeOfferSequence
 
             var updatedLogs = prev.logs
-            val summaryMsg = "$packageName | $eventTypeName | $processingState | " +
+            val offerDetails = listOfNotNull(
+                parsedOffer.offerValue?.let { "valor=$it" },
+                parsedOffer.ratePerKm?.let { "taxa/km=$it" },
+                parsedOffer.additionalValue?.let { "adicional=$it" },
+                parsedOffer.serviceCategory?.let { "categoria=$it" },
+                parsedOffer.pickupDistance?.let { "até embarque=$it" },
+                parsedOffer.tripDistance?.let { "viagem=$it" },
+                parsedOffer.pickupTime?.let { "tempo embarque=$it" },
+                parsedOffer.tripTime?.let { "tempo viagem=$it" }
+            ).joinToString("; ").ifEmpty { "nenhum campo estruturado" }
+            val summaryMsg = "$packageName | $eventTypeName | ${parsedOffer.source.displayName} | $processingState | " +
                 "nós=${rawNodes.size}, textos=${extractedTexts.size}, desc=${extractedDescriptions.size}, " +
-                "parser=${parsedOffer.parsedCount}/7 | leitura=${formatMs(readLatencyMs)}, parser=${formatMs(parserLatencyMs)}, raiz=$rootStrategy"
+                "parser=${parsedOffer.parsedCount}/7 | $offerDetails | " +
+                "leitura=${formatMs(readLatencyMs)}, parser=${formatMs(parserLatencyMs)}, raiz=$rootStrategy"
 
             updatedLogs = prependLog(
                 updatedLogs,
@@ -367,6 +439,7 @@ object AccessibilityTelemetryStore {
                     nodeIdentifiers = identifiers
                 ),
                 activeOffer = nextOffer,
+                activeOfferSequence = nextOfferSequence,
                 isPreservedOffer = nextPreserved,
                 lastValidOfferTimestamp = nextValidTime,
                 diagnostics = oldDiag.copy(
@@ -407,7 +480,7 @@ object AccessibilityTelemetryStore {
                 isVisibleToUser = true
             )
         }
-        val parsed = UberOfferParser.parseFromNodes(nodes)
+        val parsed = UberOfferParser.parseFromNodes(nodes, OfferSource.MANUAL)
         val parserMs = (System.nanoTime() - startNs) / 1_000_000.0
         recordAccessibilityEvent(
             packageName = "com.ubercab.driver (simulação offline)",
@@ -439,12 +512,14 @@ object AccessibilityTelemetryStore {
     }
 
     fun resetDiagnostics() {
-        _state.update { prev ->
-            TelemetryState(
-                serviceConnected = prev.serviceConnected,
-                logs = prev.logs
-            )
-        }
+        _state.update { prev -> prev.copy(diagnostics = DiagnosticsSnapshot()) }
+        lastUiCommitMillis = 0L
+    }
+
+    internal fun resetForTests() {
+        _state.value = TelemetryState()
+        referenceModeActive = false
+        lastUiCommitMillis = 0L
     }
 
     private fun prependLog(list: List<TechnicalLogEntry>, entry: TechnicalLogEntry): List<TechnicalLogEntry> {

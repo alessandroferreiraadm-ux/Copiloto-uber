@@ -54,6 +54,17 @@ object ReportFormatter {
         appendLine(" * Estratégia de raiz: ${last.rootStrategy} (${last.rootsFound} raiz/es)")
         appendLine(" * Estado de processamento: ${last.processingState}")
 
+        appendLine("B2. METADADOS DAS JANELAS DO MOTORISTA")
+        if (telemetry.windowMetadata.isEmpty()) {
+            appendLine(" * Nenhuma janela identificável de com.ubercab.driver no evento mais recente.")
+        } else {
+            telemetry.windowMetadata.forEachIndexed { index, window ->
+                appendLine(" * Janela ${index + 1}: window.type=${window.type} | layer=${window.layer} | " +
+                    "packageName=${window.packageName} | childCount=${window.childCount} | " +
+                    "accessibilityDataSensitive=${window.accessibilityDataSensitive?.toString() ?: "indisponível (Android < 14)"}")
+            }
+        }
+
         appendLine("C. LEITURA DA ÁRVORE (DADOS BRUTOS)")
         appendLine(" * Nós lidos: ${last.nodesRead}")
         appendLine(" * Textos: ${last.textCount}")
@@ -71,6 +82,9 @@ object ReportFormatter {
         appendLine("D. INTERPRETAÇÃO DOS DADOS (PARSERS)")
         appendLine(" * Valor da oferta: ${offer.offerValue ?: "NÃO DISPONÍVEL"}")
         offer.ratePerKm?.let { appendLine(" * Ganho estimado/km: $it") }
+        appendLine(" * Valor adicional/dinâmico: ${offer.additionalValue ?: "NÃO DISPONÍVEL"}")
+        appendLine(" * Categoria: ${offer.serviceCategory ?: "NÃO DISPONÍVEL"}")
+        appendLine(" * Fonte da oferta: ${offer.source.displayName}")
         appendLine(" * Distância até embarque: ${offer.pickupDistance ?: "NÃO DISPONÍVEL"}")
         appendLine(" * Distância da viagem: ${offer.tripDistance ?: "NÃO DISPONÍVEL"}")
         appendLine(" * Tempo até embarque: ${offer.pickupTime ?: "NÃO DISPONÍVEL"}")
