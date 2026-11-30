@@ -43,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.telemetry.OcrCaptureSnapshot
 import com.example.data.telemetry.RealEventSnapshot
 
 private enum class TreeTab(val label: String) {
@@ -51,13 +52,20 @@ private enum class TreeTab(val label: String) {
     IDENTIFIERS("Identificadores")
 }
 
+private enum class TreeSource(val label: String) {
+    LAST_EVENT("Último evento"),
+    LAST_OCR("Último OCR")
+}
+
 @Composable
 fun TreeInspectorScreen(
     lastEvent: RealEventSnapshot,
+    lastOcrCapture: OcrCaptureSnapshot,
     onTestOfflineParser: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var selectedTab by remember { mutableStateOf(TreeTab.TEXTS) }
+    var selectedSource by remember { mutableStateOf(TreeSource.LAST_EVENT) }
     var showParserTester by remember { mutableStateOf(false) }
 
     Box(
@@ -76,7 +84,11 @@ fun TreeInspectorScreen(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Nós lidos: ${lastEvent.nodesRead} • Textos: ${lastEvent.textCount} • Descrições: ${lastEvent.descriptionCount} • Raiz: ${lastEvent.rootStrategy}",
+                text = if (selectedSource == TreeSource.LAST_EVENT) {
+                    "Nós lidos: ${lastEvent.nodesRead} • Textos: ${lastEvent.textCount} • Descrições: ${lastEvent.descriptionCount} • Raiz: ${lastEvent.rootStrategy}"
+                } else {
+                    "Captura: ${lastOcrCapture.timestampFormatted} • Linhas: ${lastOcrCapture.lineCount} • Origem: ${lastOcrCapture.source}"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -89,34 +101,64 @@ fun TreeInspectorScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                TreeTab.entries.forEach { tab ->
-                    val count = when (tab) {
-                        TreeTab.TEXTS -> lastEvent.extractedTexts.size
-                        TreeTab.DESCRIPTIONS -> lastEvent.extractedDescriptions.size
-                        TreeTab.IDENTIFIERS -> lastEvent.nodeIdentifiers.size
-                    }
+                TreeSource.entries.forEach { source ->
                     FilterChip(
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
-                        label = { Text("${tab.label} ($count)") },
-                        modifier = Modifier.testTag("tree_tab_${tab.name.lowercase()}")
+                        selected = selectedSource == source,
+                        onClick = { selectedSource = source },
+                        label = {
+                            val count = if (source == TreeSource.LAST_EVENT) lastEvent.textCount else lastOcrCapture.lineCount
+                            Text("${source.label} ($count)")
+                        },
+                        modifier = Modifier.testTag("tree_source_${source.name.lowercase()}")
                     )
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            val itemsList = when (selectedTab) {
-                TreeTab.TEXTS -> lastEvent.extractedTexts
-                TreeTab.DESCRIPTIONS -> lastEvent.extractedDescriptions
-                TreeTab.IDENTIFIERS -> lastEvent.nodeIdentifiers
+            if (selectedSource == TreeSource.LAST_EVENT) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TreeTab.entries.forEach { tab ->
+                        val count = when (tab) {
+                            TreeTab.TEXTS -> lastEvent.extractedTexts.size
+                            TreeTab.DESCRIPTIONS -> lastEvent.extractedDescriptions.size
+                            TreeTab.IDENTIFIERS -> lastEvent.nodeIdentifiers.size
+                        }
+                        FilterChip(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            label = { Text("${tab.label} ($count)") },
+                            modifier = Modifier.testTag("tree_tab_${tab.name.lowercase()}")
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            val itemsList = if (selectedSource == TreeSource.LAST_OCR) {
+                lastOcrCapture.lines
+            } else {
+                when (selectedTab) {
+                    TreeTab.TEXTS -> lastEvent.extractedTexts
+                    TreeTab.DESCRIPTIONS -> lastEvent.extractedDescriptions
+                    TreeTab.IDENTIFIERS -> lastEvent.nodeIdentifiers
+                }
             }
 
             if (itemsList.isEmpty()) {
-                val emptyMessage = when (selectedTab) {
-                    TreeTab.TEXTS -> "Nenhum text bruto extraído neste evento."
-                    TreeTab.DESCRIPTIONS -> "Nenhuma contentDescription, hintText ou stateDescription extraída neste evento."
-                    TreeTab.IDENTIFIERS -> "Nenhum viewIdResourceName / nó exposto neste evento."
+                val emptyMessage = if (selectedSource == TreeSource.LAST_OCR) {
+                    "Nenhuma captura OCR foi registrada ainda."
+                } else {
+                    when (selectedTab) {
+                        TreeTab.TEXTS -> "Nenhum text bruto extraído neste evento."
+                        TreeTab.DESCRIPTIONS -> "Nenhuma contentDescription, hintText ou stateDescription extraída neste evento."
+                        TreeTab.IDENTIFIERS -> "Nenhum viewIdResourceName / nó exposto neste evento."
+                    }
                 }
                 Box(
                     modifier = Modifier

@@ -90,14 +90,83 @@ class AccessibilityTelemetryStoreTest {
         assertTrue(debouncer.tryAcquire(11_500L))
     }
 
+    @Test
+    fun `keeps latest OCR lines through later empty events and replaces them only with a new OCR result`() {
+        val existingOffer = UberOfferParser.parseFromRawLines(listOf("R$ 12,75"), OfferSource.ACCESSIBILITY)
+        record(existingOffer, sequence = 20L, preserve = false)
+
+        val firstOcrLines = (1..20).map { "linha OCR original $it" }
+        recordEvent(
+            eventType = "OCR_LOCAL_RESULTADO",
+            lines = firstOcrLines,
+            parsedOffer = UberOfferParser.parseFromRawLines(emptyList(), OfferSource.LOCAL_OCR),
+            sequence = 21L
+        )
+
+        val firstCapture = AccessibilityTelemetryStore.state.value.lastOcrCapture
+        assertEquals(firstOcrLines, firstCapture.lines)
+        assertEquals(20, firstCapture.lineCount)
+        assertEquals("OCR Local / ML Kit", firstCapture.source)
+        assertTrue(firstCapture.timestampFormatted != "—")
+        assertEquals("R$ 12,75", AccessibilityTelemetryStore.state.value.activeOffer.offerValue)
+
+        recordEvent(
+            eventType = "WINDOW_CONTENT_CHANGED",
+            lines = emptyList(),
+            parsedOffer = UberOfferParser.parseFromRawLines(emptyList()),
+            sequence = 22L
+        )
+        assertTrue(AccessibilityTelemetryStore.state.value.lastEvent.extractedTexts.isEmpty())
+        assertEquals(firstOcrLines, AccessibilityTelemetryStore.state.value.lastOcrCapture.lines)
+        assertEquals("R$ 12,75", AccessibilityTelemetryStore.state.value.activeOffer.offerValue)
+
+        val secondOcrLines = listOf("nova tela", "texto OCR mais recente")
+        recordEvent(
+            eventType = "OCR_LOCAL_RESULTADO",
+            lines = secondOcrLines,
+            parsedOffer = UberOfferParser.parseFromRawLines(emptyList(), OfferSource.LOCAL_OCR),
+            sequence = 23L
+        )
+        assertEquals(secondOcrLines, AccessibilityTelemetryStore.state.value.lastOcrCapture.lines)
+        assertEquals(2, AccessibilityTelemetryStore.state.value.lastOcrCapture.lineCount)
+
+        val newerOffer = UberOfferParser.parseFromRawLines(listOf("R$ 21,40"), OfferSource.ACCESSIBILITY)
+        record(newerOffer, sequence = 24L, preserve = false)
+        assertEquals("R$ 21,40", AccessibilityTelemetryStore.state.value.activeOffer.offerValue)
+        assertEquals(secondOcrLines, AccessibilityTelemetryStore.state.value.lastOcrCapture.lines)
+    }
+
     private fun record(offer: ParsedOfferData, sequence: Long, preserve: Boolean) {
+        recordEvent(
+            eventType = "TEST",
+            lines = emptyList(),
+            parsedOffer = offer,
+            sequence = sequence,
+            preserve = preserve
+        )
+    }
+
+    private fun recordEvent(
+        eventType: String,
+        lines: List<String>,
+        parsedOffer: ParsedOfferData,
+        sequence: Long,
+        preserve: Boolean = true
+    ) {
         AccessibilityTelemetryStore.recordAccessibilityEvent(
             packageName = "com.ubercab.driver",
-            eventTypeName = "TEST",
+            eventTypeName = eventType,
             rootStrategy = "unit test",
             rootsCount = 0,
-            rawNodes = emptyList(),
-            parsedOffer = offer,
+            rawNodes = lines.mapIndexed { index, line ->
+                com.example.domain.RawNodeInfo(
+                    text = line,
+                    contentDescription = null,
+                    viewIdResourceName = "ocr_line_$index",
+                    className = if (eventType == "OCR_LOCAL_RESULTADO") "MLKitTextLine" else "TextView"
+                )
+            },
+            parsedOffer = parsedOffer,
             readLatencyMs = 0.0,
             parserLatencyMs = 0.0,
             errorDetail = null,

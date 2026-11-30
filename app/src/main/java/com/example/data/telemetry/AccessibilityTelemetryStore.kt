@@ -29,6 +29,13 @@ data class RealEventSnapshot(
     val nodeIdentifiers: List<String> = emptyList()
 )
 
+data class OcrCaptureSnapshot(
+    val timestampFormatted: String = "—",
+    val lines: List<String> = emptyList(),
+    val lineCount: Int = 0,
+    val source: String = "OCR Local / ML Kit"
+)
+
 data class WindowMetadataSnapshot(
     val type: String,
     val layer: Int,
@@ -98,6 +105,7 @@ data class DiagnosticsSnapshot(
 data class TelemetryState(
     val serviceConnected: Boolean = false,
     val lastEvent: RealEventSnapshot = RealEventSnapshot(),
+    val lastOcrCapture: OcrCaptureSnapshot = OcrCaptureSnapshot(),
     val activeOffer: ParsedOfferData = ParsedOfferData(),
     val activeOfferSequence: Long = 0L,
     val isPreservedOffer: Boolean = false,
@@ -438,6 +446,16 @@ object AccessibilityTelemetryStore {
                     extractedDescriptions = extractedDescriptions,
                     nodeIdentifiers = identifiers
                 ),
+                lastOcrCapture = if (eventTypeName == "OCR_LOCAL_RESULTADO") {
+                    OcrCaptureSnapshot(
+                        timestampFormatted = dateTimeStr,
+                        lines = extractedTexts,
+                        lineCount = extractedTexts.size,
+                        source = "OCR Local / ML Kit"
+                    )
+                } else {
+                    prev.lastOcrCapture
+                },
                 activeOffer = nextOffer,
                 activeOfferSequence = nextOfferSequence,
                 isPreservedOffer = nextPreserved,

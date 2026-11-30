@@ -267,6 +267,7 @@ fun CopilotoApp(
                         composable(ROUTE_ARVORE) {
                             TreeInspectorScreen(
                                 lastEvent = telemetry.lastEvent,
+                                lastOcrCapture = telemetry.lastOcrCapture,
                                 onTestOfflineParser = { raw ->
                                     viewModel.testOfflineParser(raw)
                                     scope.launch {
