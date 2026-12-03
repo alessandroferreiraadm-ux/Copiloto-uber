@@ -184,15 +184,28 @@ class CopilotoAccessibilityService : AccessibilityService() {
     }.getOrDefault("EVENT_${event.eventType}")
 
     private fun maybeCaptureScreenshot(event: AccessibilityEvent, sequence: Long) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                "Captura indisponível: AccessibilityService.takeScreenshot exige Android 11 (API 30) ou superior.",
+                true
+            )
+            return
+        }
         val captureEvent = event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
             event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-        if (!captureEvent || !screenshotDebouncer.tryAcquire(SystemClock.uptimeMillis())) return
+        if (!captureEvent) return
+        if (!screenshotDebouncer.tryAcquire(SystemClock.uptimeMillis())) return
 
+        AccessibilityTelemetryStore.recordCaptureDiagnostic(
+            "Etapa 1/6 — solicitação de captura enviada ao Android (sequência=" + sequence + ")."
+        )
         runCatching {
             takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
+                    AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                        "Etapa 2/6 — screenshot recebido do Android."
+                    )
                     val bitmap = runCatching {
                         val hardwareBuffer = screenshot.hardwareBuffer
                         try {
@@ -209,6 +222,9 @@ class CopilotoAccessibilityService : AccessibilityService() {
                         return
                     }
 
+                    AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                        "Etapa 3/6 — bitmap convertido (" + bitmap.width + "x" + bitmap.height + ")."
+                    )
                     val image = runCatching { InputImage.fromBitmap(bitmap, 0) }.getOrNull()
                     if (image == null) {
                         bitmap.recycle()
@@ -216,6 +232,9 @@ class CopilotoAccessibilityService : AccessibilityService() {
                         return
                     }
 
+                    AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                        "Etapa 4/6 — imagem preparada; processamento ML Kit iniciado."
+                    )
                     runCatching { textRecognizer.process(image) }
                         .onFailure { error ->
                             bitmap.recycle()
@@ -228,6 +247,9 @@ class CopilotoAccessibilityService : AccessibilityService() {
                                 val lines = recognizedText.textBlocks.flatMap { block ->
                                     block.lines.map { it.text.trim() }.filter { it.isNotEmpty() }
                                 }.distinct()
+                                AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                                    "Etapa 5/6 — OCR concluído: " + lines.size + " linhas reconhecidas."
+                                )
                                 val parseStartNs = System.nanoTime()
                                 val parsed = UberOfferParser.parseFromRawLines(lines, OfferSource.LOCAL_OCR)
                                 val parseMs = (System.nanoTime() - parseStartNs) / 1_000_000.0
