@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -53,14 +54,29 @@ class CopilotoAccessibilityService : AccessibilityService() {
         serviceScope.launch(Dispatchers.Default) { command.run() }
     }
     private var pendingTargetEvent: AccessibilityEvent? = null
+    private var targetReadRetryCount = 0
     private val targetReadRunnable = Runnable {
         val pending = pendingTargetEvent
         pendingTargetEvent = null
         if (pending != null) {
-            try {
-                processTargetAccessibilityEvent(pending)
+            val retryEvent = try {
+                if (processTargetAccessibilityEvent(pending)) null else AccessibilityEvent.obtain(pending)
             } finally {
                 pending.recycle()
+            }
+            if (retryEvent != null) {
+                if (targetReadRetryCount < MAX_ROOT_RETRIES) {
+                    targetReadRetryCount++
+                    pendingTargetEvent?.recycle()
+                    pendingTargetEvent = retryEvent
+                    mainHandler.postDelayed(targetReadRunnable, ROOT_RETRY_DELAY_MS)
+                } else {
+                    targetReadRetryCount = 0
+                    retryEvent.recycle()
+                    diagnosticLog("NO_ACCESSIBLE_ROOT persistente após $MAX_ROOT_RETRIES tentativas")
+                }
+            } else {
+                targetReadRetryCount = 0
             }
         }
     }
@@ -86,6 +102,17 @@ class CopilotoAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         isServiceBound = true
         applyServiceFlags(currentSettings)
+        runCatching {
+            val info = serviceInfo
+            if (info != null) {
+                diagnosticLog("FLAGS = 0x${Integer.toHexString(info.flags)}")
+                diagnosticLog("CAN_RETRIEVE = ${info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT != 0}")
+            } else {
+                diagnosticLog("SERVICE_INFO = null")
+            }
+        }.onFailure { error ->
+            diagnosticLog("SERVICE_INFO_DIAGNOSTIC_ERROR = ${error.message ?: error.javaClass.simpleName}")
+        }
         AccessibilityTelemetryStore.setServiceConnected(true)
     }
 
@@ -103,14 +130,22 @@ class CopilotoAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Aguarda a interface estabilizar antes de consultar a árvore de acessibilidade.
+        // STATE_CHANGED inicia leitura imediata; CONTENT_CHANGED usa debounce para evitar rajadas.
+        val delay = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                targetReadRetryCount = 0
+                0L
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> TARGET_READ_DEBOUNCE_MS
+            else -> TARGET_READ_DEBOUNCE_MS
+        }
         pendingTargetEvent?.recycle()
         pendingTargetEvent = AccessibilityEvent.obtain(event)
         mainHandler.removeCallbacks(targetReadRunnable)
-        mainHandler.postDelayed(targetReadRunnable, TARGET_READ_DEBOUNCE_MS)
+        mainHandler.postDelayed(targetReadRunnable, delay)
     }
 
-    private fun processTargetAccessibilityEvent(event: AccessibilityEvent) {
+    private fun processTargetAccessibilityEvent(event: AccessibilityEvent): Boolean {
         val pkg = event.packageName?.toString() ?: return
         val targetPkg = currentSettings.targetPackage
         val captureSequence = eventSequence.incrementAndGet()
@@ -130,6 +165,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
         if (resolution.roots.isEmpty()) {
             safeRecycleAll(nodesToRecycle)
             val readMs = (System.nanoTime() - readStartNs) / 1_000_000.0
+            diagnosticLog("NO_ROOT ▸ event=$eventName | pkg=$pkg | retry=$targetReadRetryCount")
             AccessibilityTelemetryStore.recordAccessibilityEvent(
                 packageName = pkg,
                 eventTypeName = eventName,
@@ -144,9 +180,10 @@ class CopilotoAccessibilityService : AccessibilityService() {
                 throttleUiMs = currentSettings.throttleUiMs,
                 captureSequence = captureSequence
             )
-            return
+            return false
         }
 
+        logRootDiagnostics(resolution.roots)
         val collectedNodes = ArrayList<RawNodeInfo>(64)
         try {
             for (root in resolution.roots) {
@@ -178,6 +215,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
             throttleUiMs = currentSettings.throttleUiMs,
             captureSequence = captureSequence
         )
+        return true
     }
 
     private fun processReferenceEvent(event: AccessibilityEvent, packageName: String) {
@@ -200,6 +238,37 @@ class CopilotoAccessibilityService : AccessibilityService() {
             processingTimeMs = readMs,
             errorDetail = if (collectedNodes.isEmpty()) "Árvore vazia na referência" else null
         )
+    }
+
+    private fun diagnosticLog(message: String) {
+        Log.i(DIAGNOSTIC_TAG, message)
+        AccessibilityTelemetryStore.recordCaptureDiagnostic(message, false)
+    }
+
+    private fun logRootDiagnostics(roots: List<AccessibilityNodeInfo>) {
+        roots.forEachIndexed { rootIndex, root ->
+            val packageName = runCatching { root.packageName?.toString() }.getOrNull()
+            val className = runCatching { root.className?.toString()?.substringAfterLast('.') }.getOrNull()
+            val childCount = runCatching { root.childCount }.getOrDefault(0)
+            diagnosticLog("ROOT ▸ pkg=$packageName | cls=$className | filhos=$childCount | rootIndex=$rootIndex")
+            for (index in 0 until childCount) {
+                val node = runCatching { root.getChild(index) }.getOrNull() ?: continue
+                try {
+                    val nodeClass = runCatching { node.className?.toString()?.substringAfterLast('.') }.getOrNull()
+                    val rawId = runCatching { node.viewIdResourceName }.getOrNull() ?: "sem_id"
+                    val id = rawId.substringAfterLast('/')
+                    val txt = runCatching { node.text?.toString()?.take(30) }.getOrNull().orEmpty()
+                    val desc = runCatching { node.contentDescription?.toString()?.take(30) }.getOrNull().orEmpty()
+                    val important = runCatching { node.isImportantForAccessibility }.getOrDefault(false)
+                    diagnosticLog("NODE[$index] ▸ cls=$nodeClass | id=$id | txt='$txt' | desc='$desc' | important=$important")
+                } finally {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        @Suppress("DEPRECATION")
+                        runCatching { node.recycle() }
+                    }
+                }
+            }
+        }
     }
 
     private fun eventName(event: AccessibilityEvent): String = runCatching {
@@ -517,6 +586,9 @@ class CopilotoAccessibilityService : AccessibilityService() {
     companion object {
         private const val MAX_TREE_DEPTH = 26
         private const val MAX_NODES_PER_EVENT = 350
-        private const val TARGET_READ_DEBOUNCE_MS = 350L
+        private const val TARGET_READ_DEBOUNCE_MS = 300L
+        private const val ROOT_RETRY_DELAY_MS = 150L
+        private const val MAX_ROOT_RETRIES = 3
+        private const val DIAGNOSTIC_TAG = "CopilotoDetector"
     }
 }
