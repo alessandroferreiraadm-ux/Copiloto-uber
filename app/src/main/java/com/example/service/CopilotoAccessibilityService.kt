@@ -118,7 +118,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        val pkg = event.packageName?.toString() ?: return
+        val pkg = event.packageName?.toString() ?: return false
         val targetPkg = currentSettings.targetPackage
         val selfPkg = applicationContext.packageName
         val isTargetApp = pkg == targetPkg
@@ -246,26 +246,45 @@ class CopilotoAccessibilityService : AccessibilityService() {
     }
 
     private fun logRootDiagnostics(roots: List<AccessibilityNodeInfo>) {
-        roots.forEachIndexed { rootIndex, root ->
-            val packageName = runCatching { root.packageName?.toString() }.getOrNull()
-            val className = runCatching { root.className?.toString()?.substringAfterLast('.') }.getOrNull()
-            val childCount = runCatching { root.childCount }.getOrDefault(0)
-            diagnosticLog("ROOT ▸ pkg=$packageName | cls=$className | filhos=$childCount | rootIndex=$rootIndex")
-            for (index in 0 until childCount) {
-                val node = runCatching { root.getChild(index) }.getOrNull() ?: continue
-                try {
-                    val nodeClass = runCatching { node.className?.toString()?.substringAfterLast('.') }.getOrNull()
-                    val rawId = runCatching { node.viewIdResourceName }.getOrNull() ?: "sem_id"
-                    val id = rawId.substringAfterLast('/')
-                    val txt = runCatching { node.text?.toString()?.take(30) }.getOrNull().orEmpty()
-                    val desc = runCatching { node.contentDescription?.toString()?.take(30) }.getOrNull().orEmpty()
-                    val important = runCatching { node.isImportantForAccessibility }.getOrDefault(false)
-                    diagnosticLog("NODE[$index] ▸ cls=$nodeClass | id=$id | txt='$txt' | desc='$desc' | important=$important")
-                } finally {
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        @Suppress("DEPRECATION")
-                        runCatching { node.recycle() }
-                    }
+        // Diagnóstico limitado para não gerar logs excessivos; inclui raiz e descendentes.
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        val visited = IdentityHashMap<AccessibilityNodeInfo, Boolean>()
+        roots.forEach { queue.addLast(it to 0) }
+        var index = 0
+        try {
+            while (queue.isNotEmpty() && index < MAX_DIAGNOSTIC_NODES) {
+                val (node, depth) = queue.removeFirst()
+                if (visited.put(node, true) != null) continue
+                val nodeClass = runCatching { node.className?.toString()?.substringAfterLast('.') }.getOrNull()
+                val packageName = runCatching { node.packageName?.toString() }.getOrNull()
+                val rawId = runCatching { node.viewIdResourceName }.getOrNull() ?: "sem_id"
+                val id = rawId.substringAfterLast('/')
+                val txt = runCatching { node.text?.toString()?.take(80) }.getOrNull().orEmpty()
+                val desc = runCatching { node.contentDescription?.toString()?.take(80) }.getOrNull().orEmpty()
+                val important = runCatching { node.isImportantForAccessibility }.getOrDefault(false)
+                val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
+                val children = runCatching { node.childCount }.getOrDefault(0)
+                if (depth == 0) {
+                    diagnosticLog("ROOT ▸ pkg=$packageName | cls=$nodeClass | filhos=$children")
+                }
+                diagnosticLog("NODE[$index] ▸ depth=$depth | cls=$nodeClass | id=$id | txt='$txt' | desc='$desc' | important=$important | visible=$visible | filhos=$children")
+                index++
+                for (childIndex in 0 until children) {
+                    val child = runCatching { node.getChild(childIndex) }.getOrNull() ?: continue
+                    queue.addLast(child to depth + 1)
+                }
+            }
+            if (queue.isNotEmpty()) diagnosticLog("NODE_DIAGNOSTICS_TRUNCATED ▸ limite=$MAX_DIAGNOSTIC_NODES")
+        } finally {
+            // Nós obtidos aqui são cópias independentes e precisam ser reciclados em versões antigas.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                visited.keys.forEach { node ->
+                    @Suppress("DEPRECATION")
+                    runCatching { node.recycle() }
+                }
+                queue.forEach { (node, _) ->
+                    @Suppress("DEPRECATION")
+                    runCatching { node.recycle() }
                 }
             }
         }
@@ -586,6 +605,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
     companion object {
         private const val MAX_TREE_DEPTH = 26
         private const val MAX_NODES_PER_EVENT = 350
+        private const val MAX_DIAGNOSTIC_NODES = 120
         private const val TARGET_READ_DEBOUNCE_MS = 300L
         private const val ROOT_RETRY_DELAY_MS = 150L
         private const val MAX_ROOT_RETRIES = 3
