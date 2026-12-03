@@ -55,7 +55,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
     }
     private var pendingTargetEvent: AccessibilityEvent? = null
     private var targetReadRetryCount = 0
-    private val targetReadRunnable = Runnable {
+    private val targetReadRunnable: Runnable = Runnable {
         val pending = pendingTargetEvent
         pendingTargetEvent = null
         if (pending != null) {
@@ -118,7 +118,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        val pkg = event.packageName?.toString() ?: return false
+        val pkg = event.packageName?.toString() ?: return
         val targetPkg = currentSettings.targetPackage
         val selfPkg = applicationContext.packageName
         val isTargetApp = pkg == targetPkg
@@ -146,7 +146,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
     }
 
     private fun processTargetAccessibilityEvent(event: AccessibilityEvent): Boolean {
-        val pkg = event.packageName?.toString() ?: return
+        val pkg = event.packageName?.toString() ?: return false
         val targetPkg = currentSettings.targetPackage
         val captureSequence = eventSequence.incrementAndGet()
         val readStartNs = System.nanoTime()
