@@ -278,9 +278,9 @@ class CopilotoAccessibilityService : AccessibilityService() {
                                 )
                                 AccessibilityTelemetryStore.recordCaptureDiagnostic(
                                     if (parsed.isValidOffer) {
-                                        "OCR Local identificou ${parsed.offerValue}; ${parsed.serviceCategory ?: "categoria não identificada"}."
+                                        "Etapa 6/6 — parser recebeu o OCR e identificou ${parsed.parsedCount} campos; valor=${parsed.offerValue}; categoria=${parsed.serviceCategory ?: "não identificada"}."
                                     } else {
-                                        "OCR Local processou ${lines.size} linhas; nenhuma oferta válida identificada."
+                                        "Etapa 6/6 — parser recebeu ${lines.size} linhas, mas não identificou uma oferta válida."
                                     },
                                     isError = !parsed.isValidOffer
                                 )
