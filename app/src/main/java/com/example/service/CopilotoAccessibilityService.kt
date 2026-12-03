@@ -47,9 +47,22 @@ class CopilotoAccessibilityService : AccessibilityService() {
     private val screenshotDebouncer = ScreenshotDebouncer()
     private val eventSequence = AtomicLong(AccessibilityTelemetryStore.state.value.activeOfferSequence)
     private val textRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
-    private val mainExecutor = Executor { command -> Handler(Looper.getMainLooper()).post(command) }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainExecutor = Executor { command -> mainHandler.post(command) }
     private val backgroundExecutor = Executor { command ->
         serviceScope.launch(Dispatchers.Default) { command.run() }
+    }
+    private var pendingTargetEvent: AccessibilityEvent? = null
+    private val targetReadRunnable = Runnable {
+        val pending = pendingTargetEvent
+        pendingTargetEvent = null
+        if (pending != null) {
+            try {
+                processTargetAccessibilityEvent(pending)
+            } finally {
+                pending.recycle()
+            }
+        }
     }
 
     @Volatile
@@ -90,6 +103,16 @@ class CopilotoAccessibilityService : AccessibilityService() {
             return
         }
 
+        // Aguarda a interface estabilizar antes de consultar a árvore de acessibilidade.
+        pendingTargetEvent?.recycle()
+        pendingTargetEvent = AccessibilityEvent.obtain(event)
+        mainHandler.removeCallbacks(targetReadRunnable)
+        mainHandler.postDelayed(targetReadRunnable, TARGET_READ_DEBOUNCE_MS)
+    }
+
+    private fun processTargetAccessibilityEvent(event: AccessibilityEvent) {
+        val pkg = event.packageName?.toString() ?: return
+        val targetPkg = currentSettings.targetPackage
         val captureSequence = eventSequence.incrementAndGet()
         val readStartNs = System.nanoTime()
         val eventName = eventName(event)
@@ -298,6 +321,9 @@ class CopilotoAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         isServiceBound = false
         AccessibilityTelemetryStore.setServiceConnected(false)
+        mainHandler.removeCallbacks(targetReadRunnable)
+        pendingTargetEvent?.recycle()
+        pendingTargetEvent = null
         serviceScope.cancel()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) runCatching { textRecognizer.close() }
         super.onDestroy()
@@ -310,7 +336,8 @@ class CopilotoAccessibilityService : AccessibilityService() {
             // inspectAllWindows still controls whether all roots are traversed.
             var flags = AccessibilityServiceInfo.DEFAULT or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
-                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                AccessibilityServiceInfo.FLAG_REQUEST_ENHANCED_WEB_ACCESSIBILITY
             if (settings.includeNotImportantViews) {
                 flags = flags or AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
             }
@@ -482,5 +509,6 @@ class CopilotoAccessibilityService : AccessibilityService() {
     companion object {
         private const val MAX_TREE_DEPTH = 26
         private const val MAX_NODES_PER_EVENT = 350
+        private const val TARGET_READ_DEBOUNCE_MS = 350L
     }
 }
