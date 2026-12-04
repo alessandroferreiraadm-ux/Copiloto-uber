@@ -115,9 +115,9 @@ object UberOfferParser {
             "recusar"
         ).any { visibleText.contains(it) }
 
-        val hasCurrency = Regex("""r\\s*\\$\\s*\\d""", RegexOption.IGNORE_CASE)
+        val hasCurrency = Regex("""r\s*\$\s*\d""", RegexOption.IGNORE_CASE)
             .containsMatchIn(visibleText)
-        val hasTripMetric = Regex("""\\d+(?:[.,]\\d+)?\\s*(?:km|m|min|h)\\b""", RegexOption.IGNORE_CASE)
+        val hasTripMetric = Regex("""\d+(?:[.,]\d+)?\s*(?:km|m|min|h)\b""", RegexOption.IGNORE_CASE)
             .containsMatchIn(visibleText)
 
         return hasAction && hasCurrency && hasTripMetric
