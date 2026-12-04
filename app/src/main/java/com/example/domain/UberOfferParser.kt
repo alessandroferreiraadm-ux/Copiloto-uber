@@ -95,6 +95,34 @@ object UberOfferParser {
         RegexOption.IGNORE_CASE
     )
 
+    /**
+     * Strict gate: map pins, surge labels and isolated prices are not offers.
+     * Require an explicit trip-card action plus a monetary amount and at least
+     * one trip metric (distance or duration) in the accessible card content.
+     */
+    fun hasOfferContext(nodes: List<RawNodeInfo>): Boolean {
+        val visibleText = nodes.asSequence()
+            .filter { it.isVisibleToUser }
+            .flatMap { it.bestReadableStrings().asSequence() }
+            .joinToString(" ")
+            .lowercase()
+
+        val hasAction = listOf(
+            "aceitar viagem",
+            "deslize para aceitar",
+            "aceitar",
+            "recusar viagem",
+            "recusar"
+        ).any { visibleText.contains(it) }
+
+        val hasCurrency = Regex("""r\\s*\\$\\s*\\d""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(visibleText)
+        val hasTripMetric = Regex("""\\d+(?:[.,]\\d+)?\\s*(?:km|m|min|h)\\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(visibleText)
+
+        return hasAction && hasCurrency && hasTripMetric
+    }
+
     fun parseFromRawLines(
         lines: List<String>,
         source: OfferSource = OfferSource.ACCESSIBILITY
