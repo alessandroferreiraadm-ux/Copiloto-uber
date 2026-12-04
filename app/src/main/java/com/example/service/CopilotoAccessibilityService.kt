@@ -73,6 +73,12 @@ class CopilotoAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         isServiceBound = true
         applyServiceFlags(currentSettings)
+        val info = serviceInfo
+        val canRetrieveWindowContent = info != null &&
+            (info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT) != 0
+        AccessibilityTelemetryStore.recordCaptureDiagnostic(
+            "SERVIÇO_CONECTADO — canRetrieveWindowContent=$canRetrieveWindowContent; flags=${info?.flags ?: -1}; capabilities=${info?.capabilities ?: -1}."
+        )
         AccessibilityTelemetryStore.setServiceConnected(true)
     }
 
@@ -101,8 +107,6 @@ class CopilotoAccessibilityService : AccessibilityService() {
         } finally {
             safeRecycleWindows(activeWindows)
         }
-
-        maybeCaptureScreenshot(event, captureSequence)
 
         if (resolution.roots.isEmpty()) {
             safeRecycleAll(nodesToRecycle)
@@ -134,12 +138,30 @@ class CopilotoAccessibilityService : AccessibilityService() {
         }
         val readMs = (System.nanoTime() - readStartNs) / 1_000_000.0
 
+        val hasOfferContext = UberOfferParser.hasOfferContext(collectedNodes)
+        if (hasOfferContext) {
+            AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                "CONTEXTO_DE_OFERTA_CONFIRMADO — OCR autorizado após validação da árvore."
+            )
+            maybeCaptureScreenshot(event, captureSequence, hasOfferContext = true)
+        } else {
+            AccessibilityTelemetryStore.recordCaptureDiagnostic(
+                "SEM_OFERTA — OCR bloqueado; contexto de cartão de corrida não confirmado."
+            )
+        }
+
         val parseStartNs = System.nanoTime()
-        val parsed = UberOfferParser.parseFromNodes(collectedNodes, OfferSource.ACCESSIBILITY)
+        val parsed = if (hasOfferContext) {
+            UberOfferParser.parseFromNodes(collectedNodes, OfferSource.ACCESSIBILITY)
+        } else {
+            com.example.domain.ParsedOfferData(source = OfferSource.ACCESSIBILITY)
+        }
         val parseMs = (System.nanoTime() - parseStartNs) / 1_000_000.0
-        val errorMsg = if (collectedNodes.isEmpty()) {
-            "Árvore vazia retornada (${resolution.strategyLabel})"
-        } else null
+        val errorMsg = when {
+            collectedNodes.isEmpty() -> "Árvore vazia retornada (${resolution.strategyLabel})"
+            !hasOfferContext -> "SEM_OFERTA: marcadores fortes de cartão de corrida ausentes"
+            else -> null
+        }
 
         AccessibilityTelemetryStore.recordAccessibilityEvent(
             packageName = pkg,
@@ -183,7 +205,8 @@ class CopilotoAccessibilityService : AccessibilityService() {
         AccessibilityEvent.eventTypeToString(event.eventType).removePrefix("TYPE_")
     }.getOrDefault("EVENT_${event.eventType}")
 
-    private fun maybeCaptureScreenshot(event: AccessibilityEvent, sequence: Long) {
+    private fun maybeCaptureScreenshot(event: AccessibilityEvent, sequence: Long, hasOfferContext: Boolean) {
+        if (!hasOfferContext) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             AccessibilityTelemetryStore.recordCaptureDiagnostic(
                 "Captura indisponível: AccessibilityService.takeScreenshot exige Android 11 (API 30) ou superior.",
@@ -502,7 +525,7 @@ class CopilotoAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val MAX_TREE_DEPTH = 26
-        private const val MAX_NODES_PER_EVENT = 350
+        private const val MAX_TREE_DEPTH = 64
+        private const val MAX_NODES_PER_EVENT = 2500
     }
 }
